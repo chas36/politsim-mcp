@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "politsim-mcp"
+version = "0.1.0a1"
+description = "Read-only MCP connector for players of the PolitSim forum (preview)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["mcp==2.4.1"]
+
+[project.optional-dependencies]
+test = ["pytest==9.2.0"]
+
+[project.scripts]
+politsim-mcp-player = "politsim_mcp.player:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "B", "UP", "I"]
