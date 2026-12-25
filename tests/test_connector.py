@@ -11,7 +11,7 @@ from pathlib import Path
 
 import anyio
 import pytest
-from fake_forum import ALICE, BOB, KEYS, POSTS, USERS, WRONG_KEYS, FakeForum
+from fake_forum import ALICE, BOB, FEATURE_KEY, KEYS, POSTS, USERS, WRONG_KEYS, FakeForum
 from mcp import Client, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -26,12 +26,12 @@ TOOLS = [
 class Lab:
     def __init__(self, forum, tmp_path):
         self.forum, self.tmp, self.stderr = forum, tmp_path, tmp_path / "stderr.txt"
-        self.file = tmp_path / "player.key"
+        self.file, self.extra = tmp_path / "player.key", {}
 
     def env(self, key):
         self.file.write_text(key + "\n")
         self.file.chmod(0o600)
-        return {"POLITSIM_MCP_PLAYER_KEY_FILE": str(self.file)}
+        return {"POLITSIM_MCP_PLAYER_KEY_FILE": str(self.file)} | self.extra
 
     def session(self, key, *steps, mode="auto", root=None):
         """Run steps (tool, args) in one MCP session; return (tools, [(is_error, data or text)])."""
@@ -136,6 +136,7 @@ def test_wrong_keys_and_accounts_get_nothing(lab, lenient):
         for result in lab.session(key, *[(tool, {}) for tool in TOOLS[:2]])[1]:
             failed(result, "credential_not_allowed")
     failed(lab.call("synthetic-unknown-key-99", "player_list_nodes"), "credential_rejected")
+    failed(lab.call(FEATURE_KEY, "player_list_nodes"), "credential_not_allowed")  # optional scopes need the setting
     assert set(lab.routes()) == {"politsim-mcp-identity"}
 
 
@@ -336,7 +337,7 @@ def test_time_limit_includes_waiting_for_a_slot():
     from politsim_mcp.server import build_server
 
     class SlowForum:
-        async def identity(self):
+        async def identity(self, _extended):
             await anyio.sleep(30)
 
     async def go():

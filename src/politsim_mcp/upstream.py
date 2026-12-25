@@ -1,9 +1,11 @@
-"""Bounded GET-only access to a fixed set of read endpoints of one forum.
+"""Bounded access to a fixed set of endpoints of one forum.
 
-There is deliberately no public method taking a path or URL, no write method and no way to act as
-another user: the forum itself decides what the key's owner sees.
+There is deliberately no public method taking a path or URL and no way to act as another user: the forum itself
+decides what the key's owner sees. The only request that is not a GET stores a draft, which publishes nothing.
+There is no method that approves or publishes a draft, because the forum has none for a key.
 """
 
+import re
 import time
 from typing import Any
 from urllib.parse import urlencode
@@ -53,16 +55,18 @@ class Forum:
             elif isinstance(value, list):
                 stack.extend(value)
 
-    async def _get(self, path: str, refusals: dict[int, str] = HIDDEN, **params: int) -> dict[str, Any]:
-        url = f"{API_ROOT}/{path}"
-        if params:
-            url += "&" + urlencode(params)
+    async def _get(self, path: str, refusals: dict[int, str] = HIDDEN, **params: int | str) -> dict[str, Any]:
+        return await self._request("GET", path + ("&" + urlencode(params) if params else ""), refusals)
+
+    async def _request(
+        self, method: str, path: str, refusals: dict[int, str], form: dict[str, str] | None = None
+    ) -> dict[str, Any]:
         async with self._pace:
             await anyio.sleep(max(0.0, self._next_at - time.monotonic()))
             self._next_at = time.monotonic() + MIN_INTERVAL_SECONDS
         body = bytearray()
         try:
-            async with self._http.stream("GET", url) as response:
+            async with self._http.stream(method, f"{API_ROOT}/{path}", data=form) as response:
                 status = response.status_code
                 if status == 200:
                     async for chunk in response.aiter_bytes():
@@ -94,13 +98,40 @@ class Forum:
             raise Failure("upstream_error")
         return value
 
-    async def identity(self) -> tuple[dict[str, Any], dict[str, Any]]:
-        """(key, user) as the forum's own server-side part reports them. There is no other source and no fallback."""
-        data = await self._get("politsim-mcp-identity/", {403: "credential_not_allowed", 404: "not_ready"})
-        key, me = data.get("key"), data.get("me")
-        if not isinstance(key, dict) or not isinstance(me, dict):
+    async def identity(self, extended: bool = False) -> tuple[dict[str, Any], dict[str, Any], frozenset[str]]:
+        """(key, user, features the forum has switched on) as the forum's own server-side part reports them.
+
+        A plain key has one route and a key with optional scopes another; neither is tried instead of the other.
+        """
+        path = "politsim-mcp-player/" if extended else "politsim-mcp-identity/"
+        data = await self._get(path, {403: "credential_not_allowed", 404: "not_ready"})
+        key, me, enabled = data.get("key"), data.get("me"), data.get("enabled") if extended else []
+        if not isinstance(key, dict) or not isinstance(me, dict) or not isinstance(enabled, list):
             raise Failure("upstream_error")
-        return key, me
+        if not all(isinstance(scope, str) for scope in enabled):
+            raise Failure("upstream_error")
+        return key, me, frozenset(enabled)
+
+    async def conversations(self, page: int) -> dict[str, Any]:
+        return await self._get("politsim-mcp-conversations/", page=page)
+
+    async def conversation(self, conversation_id: int, page: int) -> dict[str, Any]:
+        return await self._get("politsim-mcp-conversation/", conversation_id=int(conversation_id), page=page)
+
+    async def draft(self, draft_id: str) -> dict[str, Any]:
+        return draft_of(await self._get("politsim-mcp-drafts/", draft_id=draft_id), draft_id)
+
+    async def create_draft(self, kind: str, fields: dict[str, int | str]) -> dict[str, Any]:
+        """Store a draft. Sent once: after an unclear answer it is not repeated."""
+        refusals = {400: "invalid_arguments", 403: "credential_not_allowed", 404: "not_available", 429: "draft_limit"}
+        form = {"kind": kind} | {name: str(value) for name, value in fields.items()}
+        try:
+            draft = draft_of(await self._request("POST", "politsim-mcp-drafts/", refusals, form))
+        except Failure as error:
+            raise Failure("draft_uncertain" if error.code == "upstream_error" else error.code) from None
+        if draft["kind"] != kind or draft["state"] != "pending":
+            raise Failure("draft_uncertain")
+        return draft
 
     async def nodes(self) -> list[dict[str, Any]]:
         return rows(await self._get("nodes/"), "nodes")
@@ -117,6 +148,25 @@ class Forum:
 
     async def post(self, post_id: int) -> dict[str, Any]:
         return await self._object(f"posts/{int(post_id)}/", "post")
+
+
+def draft_of(data: dict[str, Any], draft_id: str | None = None) -> dict[str, Any]:
+    draft = data.get("draft")
+    if not isinstance(draft, dict):
+        raise Failure("upstream_error")
+    found, states = draft.get("draft_id"), ("pending", "done", "cancelled", "expired", "refused")
+    if (
+        not isinstance(found, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", found)
+        or found != (draft_id or found)
+        or draft.get("state") not in states
+        or draft.get("result_type") not in ("", "thread", "post")
+        or not isinstance(draft.get("kind"), str)
+        or type(draft.get("expires_at")) is not int
+        or type(draft.get("result_id")) is not int
+    ):
+        raise Failure("upstream_error")
+    return draft
 
 
 def rows(data: dict[str, Any], field: str) -> list[dict[str, Any]]:

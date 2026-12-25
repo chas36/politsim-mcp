@@ -24,6 +24,8 @@ from .upstream import Forum
 COMMAND = "politsim-mcp-player"
 KEY_FILE = "POLITSIM_MCP_PLAYER_KEY_FILE"
 SCOPES = ("node:read", "politsim_mcp:identity", "thread:read")  # exactly these, no more and no fewer
+FEATURES = "POLITSIM_MCP_PLAYER_FEATURES"
+OPTIONAL = ("conversation_read", "forum_draft", "conversation_draft")  # each needs its own scope of the key as well
 
 log = logging.getLogger("politsim_mcp")
 
@@ -38,6 +40,7 @@ class Args(BaseModel):
 class Identity:
     user_id: int
     username: str
+    scopes: tuple[str, ...] = SCOPES
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,8 @@ class Tool:
     description: str
     args: type[Args]
     run: Callable[[Forum, Identity, Any], Awaitable[dict[str, Any]]]
+    features: tuple[str, ...] = ()  # any one of them is enough; none means a basic tool
+    drafts: bool = False  # stores a draft on the forum
 
 
 def is_id(value: Any, expected: int) -> bool:
@@ -54,19 +59,23 @@ def is_id(value: Any, expected: int) -> bool:
     return type(value) is int and value == expected
 
 
-def judge(key: dict[str, Any], me: dict[str, Any]) -> Identity:
+def scope_of(feature: str) -> str:
+    return f"politsim_mcp:{feature}"
+
+
+def judge(key: dict[str, Any], me: dict[str, Any], features: Iterable[str] = ()) -> Identity:
     """The only decision about who may use the connector: an ordinary player with a dedicated key.
 
     Deny by default: a missing, null or mistyped value is refused, never assumed.
     """
-    scopes = key.get("scopes")
+    scopes, planned = key.get("scopes"), sorted([*SCOPES, *map(scope_of, features)])
     user_id, username = me.get("user_id"), me.get("username")
     if (
         key.get("type") != "user"  # refuses super-user and guest keys
         or key.get("allow_all_scopes") is not False
         or not isinstance(scopes, list)
         or not all(isinstance(scope, str) for scope in scopes)
-        or sorted(scopes) != sorted(SCOPES)
+        or sorted(scopes) != planned
         or type(user_id) is not int
         or user_id <= 0
         or not is_id(key.get("user_id"), user_id)
@@ -78,7 +87,7 @@ def judge(key: dict[str, Any], me: dict[str, Any]) -> Identity:
         or me.get("is_super_admin") is not False
     ):
         raise Failure("credential_not_allowed")
-    return Identity(user_id, username)
+    return Identity(user_id, username, tuple(planned))
 
 
 class RateLimit:
@@ -99,12 +108,13 @@ def build_server(
     forum: Forum,
     tools: Iterable[Tool],
     instructions: str,
+    features: frozenset[str] = frozenset(),
     *,
     calls_per_minute: int = 30,
     concurrency: int = 2,
     call_seconds: float = 90,
 ) -> Server:
-    by_name = {tool.name: tool for tool in tools}
+    by_name = {tool.name: tool for tool in tools if not tool.features or features & set(tool.features)}
     rate, slots = RateLimit(calls_per_minute), anyio.CapacityLimiter(concurrency)
 
     async def list_tools(_ctx: Any, _params: Any) -> types.ListToolsResult:
@@ -116,7 +126,10 @@ def build_server(
                     description=tool.description,
                     input_schema=tool.args.model_json_schema(),
                     annotations=types.ToolAnnotations(
-                        read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True
+                        read_only_hint=not tool.drafts,
+                        destructive_hint=False,
+                        idempotent_hint=not tool.drafts,
+                        open_world_hint=True,
                     ),
                 )
                 for tool in by_name.values()
@@ -134,7 +147,10 @@ def build_server(
             raise Failure("invalid_arguments") from None
         with anyio.fail_after(call_seconds):  # includes waiting for a free slot
             async with slots:
-                identity = judge(*await forum.identity())  # on every call, so revocation is immediate
+                key, me, enabled = await forum.identity(bool(features))  # on every call, so revocation is immediate
+                identity = judge(key, me, features)
+                if tool.features and not enabled & {scope_of(name) for name in features & set(tool.features)}:
+                    raise Failure("feature_off")
                 result = await tool.run(forum, identity, args)
         forum.refuse_reflected_key(result)
         return json.dumps(result, ensure_ascii=False)
@@ -145,7 +161,7 @@ def build_server(
         except Failure as error:
             code = error.code
         except TimeoutError:
-            code = "upstream_error"
+            code = "draft_uncertain" if params.name in by_name and by_name[params.name].drafts else "upstream_error"
         except Exception as error:  # no traceback: it could carry forum content
             log.error("unexpected %s", type(error).__name__)
             code = "internal_error"
@@ -176,8 +192,16 @@ def read_key(path: str) -> str:
     return key
 
 
+def read_features(text: str) -> frozenset[str]:
+    """Optional features the player has asked for. The key must have exactly their scopes, or everything is refused."""
+    names = [name.strip() for name in text.split(",")] if text.strip() else []
+    if len(set(names)) != len(names) or not set(names) <= set(OPTIONAL):
+        raise ValueError(f"{FEATURES} may list only: {', '.join(OPTIONAL)}")
+    return frozenset(names)
+
+
 def run_stdio(tools: Iterable[Tool], instructions: str) -> None:
-    """Start the connector. The only setting is the path of the key file."""
+    """Start the connector. The settings are the path of the key file and the list of optional features."""
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="%(name)s: %(levelname)s: %(message)s")
     try:
         if os.name != "posix":
@@ -186,6 +210,7 @@ def run_stdio(tools: Iterable[Tool], instructions: str) -> None:
             raise ValueError("arguments are not accepted; never put a key on the command line")
         if not os.environ.get(KEY_FILE):
             raise ValueError(f"{KEY_FILE} is required")
+        features = read_features(os.environ.get(FEATURES, ""))
         key = read_key(os.environ[KEY_FILE])
     except ValueError as error:
         sys.exit(f"{COMMAND}: {error}")
@@ -194,7 +219,7 @@ def run_stdio(tools: Iterable[Tool], instructions: str) -> None:
 
     async def serve() -> None:
         forum = Forum(key)
-        server = build_server(forum, tools, instructions)
+        server = build_server(forum, tools, instructions, features)
         try:
             async with stdio_server() as (read, write):
                 await server.run(read, write, server.create_initialization_options())

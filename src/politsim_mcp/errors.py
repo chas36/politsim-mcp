@@ -16,6 +16,18 @@ MESSAGES = {
         "Форум пока не поддерживает этот коннектор, доступ закрыт. "
         "/ The forum does not support this connector yet, access is closed."
     ),
+    "feature_off": (
+        "Эта возможность сейчас выключена на форуме. / This feature is currently switched off on the forum."
+    ),
+    "draft_limit": (
+        "Слишком много черновиков: разберите ожидающие на сайте или подождите. "
+        "/ Too many drafts: deal with the waiting ones on the site, or wait."
+    ),
+    "draft_uncertain": (
+        "Неизвестно, сохранён ли черновик. Ничего не опубликовано. Не повторяйте сразу: пусть игрок откроет список "
+        "https://politsim.com/index.php?mcp-drafts/ и проверит. / It is unknown whether the draft was stored. Nothing was "
+        "published. Do not repeat at once: let the player check the list on the site."
+    ),
     "not_available": "Не найдено или недоступно вам. / Not found or not accessible to you.",
     "upstream_error": (
         "Форум временно недоступен или ответил некорректно. / The forum is unavailable or sent a bad response."

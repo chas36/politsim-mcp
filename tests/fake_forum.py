@@ -6,6 +6,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
+PRIVATE_LIST = {"email": "private@example.test"}
 EXACT = ["node:read", "thread:read", "politsim_mcp:identity"]
 ALICE, BOB = "synthetic-alice-key-0001", "synthetic-bob-key-000002"
 
@@ -36,6 +37,13 @@ def user(user_id, name, **changes):
     return {"user_id": user_id, "username": name} | plain | changes
 
 
+FEATURE_KEY = "synthetic-features-key-1"  # Alice's other key; `fake.scopes` are its optional scopes
+OPTIONAL = [f"politsim_mcp:{name}" for name in ("conversation_draft", "conversation_read", "forum_draft")]
+CONVERSATIONS = [
+    {"conversation_id": n, "title": f"Pact {n}", "user_id": 2, "username": "Bob", "start_date": 1, "reply_count": 0}
+    | {"last_message_date": 5, "recipients": PRIVATE_LIST, "first_text": "must-not-leak"}
+    for n in (500, 501)
+]
 USERS = {
     1: user(1, "Alice"),
     2: user(2, "Bob"),
@@ -97,8 +105,9 @@ class FakeForum:
 
     def __init__(self, certificate=None):
         self.requests, self.fail, self.lenient, self.installed = [], {}, False, True
-        self.keys, self.posts = KEYS | WRONG_KEYS, dict(POSTS)
+        self.keys, self.posts = KEYS | WRONG_KEYS | {FEATURE_KEY: key(1)}, dict(POSTS)
         self.identity = None  # a fixed answer of the identity route
+        self.scopes, self.enabled, self.drafts, self.dm = OPTIONAL, OPTIONAL, {}, "Привет"
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -130,7 +139,10 @@ class FakeForum:
         self.requests.append((request.command, route, query, dict(request.headers)))
         failure = next((answer for prefix, answer in self.fail.items() if route.startswith(prefix)), None)
         if failure is None:
-            status, data = self.answer(request.headers.get("XF-Api-Key"), route, query)
+            form = request.rfile.read(int(request.headers.get("Content-Length") or 0)).decode()
+            form = {name: values[0] for name, values in parse_qs(form, keep_blank_values=True).items()}
+            value = request.headers.get("XF-Api-Key")
+            status, data = self.extended(request.command, value, route, query, form)
             if status != 200:
                 data = {"errors": [{"code": "some_code", "message": "forum detail must not leak"}]}
             failure = status, json.dumps(data).encode(), {}
@@ -141,6 +153,36 @@ class FakeForum:
         request.send_header("Content-Length", str(len(body)))
         request.end_headers()
         request.wfile.write(body)
+
+    def extended(self, method, value, route, query, form):
+        """The add-on's routes for a key with optional scopes; everything else is the forum of the basic tools."""
+        if value != FEATURE_KEY or value not in self.keys:
+            other = method != "GET" or route.startswith("politsim-mcp-") and route != "politsim-mcp-identity"
+            return (403, None) if other else self.answer(value, route, query)
+        self.keys[value]["scopes"] = sorted([*EXACT, *self.scopes])
+        if route == "politsim-mcp-identity":
+            return 403, None  # the old route takes the old key only
+        if route == "politsim-mcp-player":
+            about = {"key": self.keys[value], "me": USERS[1], "enabled": [s for s in self.enabled if s in self.scopes]}
+            return (200, self.identity or about) if self.installed else (404, None)
+        if route == "politsim-mcp-conversations":
+            return 200, {"conversations": CONVERSATIONS, "page": int(query["page"]), "has_more": False}
+        if route == "politsim-mcp-conversation":
+            if query["conversation_id"] != "500":
+                return 404, None
+            message = {"message_id": 1, "message_date": 5, "user_id": 2, "username": "Bob", "message": self.dm}
+            message |= {"truncated": False, "ip": "203.0.113.9"}
+            about = {"conversation_id": 500, "title": "Pact 500"}
+            return 200, {"conversation": about, "messages": [message] * 9, "page": int(query["page"]), "last_page": 1}
+        if route == "politsim-mcp-drafts" and method == "POST":
+            draft_id = f"{len(self.drafts) + 1:032x}"
+            state = {"state": "pending", "expires_at": 1000900, "result_type": "", "result_id": 0}
+            self.drafts[draft_id] = {"form": form, "draft": {"draft_id": draft_id, "kind": form["kind"]} | state}
+        elif route == "politsim-mcp-drafts":
+            draft_id = query["draft_id"]
+        else:
+            return self.answer(value, route, query) if method == "GET" else (403, None)
+        return (200, {"draft": self.drafts[draft_id]["draft"]}) if draft_id in self.drafts else (404, None)
 
     def answer(self, value, route, query):
         credential = self.keys.get(value)
