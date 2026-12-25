@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "politsim-mcp"
-version = "0.2.0a1"
+version = "0.2.0a2"
 description = "MCP connector for players of the PolitSim forum: reading and drafts the player approves on the site (preview)"
 readme = "README.md"
 requires-python = ">=3.11"
