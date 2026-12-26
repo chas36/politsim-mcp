@@ -108,6 +108,7 @@ class FakeForum:
         self.keys, self.posts = KEYS | WRONG_KEYS | {FEATURE_KEY: key(1)}, dict(POSTS)
         self.identity = None  # a fixed answer of the identity route
         self.scopes, self.enabled, self.drafts, self.dm = OPTIONAL, OPTIONAL, {}, "Привет"
+        self.publications, self.recipients = {}, [{"id": 2, "name": "Bob"}]
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -126,7 +127,7 @@ class FakeForum:
             self.http.socket = context.wrap_socket(self.http.socket, server_side=True)
             self.http.handle_error = lambda *_args: None  # refused handshakes are the point of that test
         scheme = "https" if certificate else "http"
-        self.root = f"{scheme}://127.0.0.1:{self.http.server_port}/index.php?api"
+        self.root = f"{scheme}://127.0.0.1:{self.http.server_port}/api"
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
 
     def close(self):
@@ -134,7 +135,7 @@ class FakeForum:
         self.http.server_close()
 
     def handle(self, request):
-        route, _, query = request.path.removeprefix("/index.php?api/").partition("&")
+        route, _, query = request.path.removeprefix("/api/").partition("?")
         route, query = route.strip("/"), {name: values[0] for name, values in parse_qs(query).items()}
         self.requests.append((request.command, route, query, dict(request.headers)))
         failure = next((answer for prefix, answer in self.fail.items() if route.startswith(prefix)), None)
@@ -180,9 +181,48 @@ class FakeForum:
             self.drafts[draft_id] = {"form": form, "draft": {"draft_id": draft_id, "kind": form["kind"]} | state}
         elif route == "politsim-mcp-drafts":
             draft_id = query["draft_id"]
+        elif route in ("politsim-mcp-publish", "politsim-mcp-publish-commit"):
+            return self.publish(method, route, query, form)
         else:
             return self.answer(value, route, query) if method == "GET" else (403, None)
         return (200, {"draft": self.drafts[draft_id]["draft"]}) if draft_id in self.drafts else (404, None)
+
+    def publish(self, method, route, query, form):
+        if method == "GET":
+            found = self.publications.get(query["publish_id"])
+            return (200, {"publication": found["row"]}) if found else (404, None)
+        if route == "politsim-mcp-publish":
+            number, kind = len(self.publications) + 1, form["kind"]
+            row = {
+                "publish_id": f"{number:032x}",
+                "kind": kind,
+                "state": "pending",
+                "reason": "",
+                "expires_at": 1000600,
+            }
+            row |= {"result_type": "", "result_id": 0}
+            token = f"{number + 0xABC000:032x}"
+            self.publications[row["publish_id"]] = {"row": row, "token": token, "form": form, "published": 0}
+            private = kind.startswith("conversation")
+            place = [
+                {"what": "section", "id": 10, "name": "Parliament"},
+                {"what": "thread", "id": 100, "name": "Bud\nget"},
+            ]
+            preview = {
+                "token": token,
+                "place": [] if private else place,
+                "recipients": self.recipients if private else [],
+            }
+            preview |= {"before": "old text" if kind == "post_edit" else None, "title": form.get("title", "")}
+            return 200, {"publication": row | preview | {"message": form["message"], "ip": "203.0.113.9"}}
+        found = self.publications.get(form["publish_id"])
+        if not found or found["token"] != form["token"]:
+            return 404, None
+        if found["row"]["state"] == "pending":
+            kind = {"thread": "thread", "thread_reply": "post", "post_edit": "post"}.get(found["row"]["kind"], "")
+            found["row"].update(state="done", result_type=kind, result_id=77 if kind else 0)
+            found["published"] += 1
+        return 200, {"publication": found["row"]}
 
     def answer(self, value, route, query):
         credential = self.keys.get(value)

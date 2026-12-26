@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "politsim-mcp"
-version = "0.2.0a2"
-description = "MCP connector for players of the PolitSim forum: reading and drafts the player approves on the site (preview)"
+version = "0.3.0a1"
+description = "MCP connector for players of the PolitSim forum: reading, drafts, and publishing the player asks for (preview)"
 readme = "README.md"
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]

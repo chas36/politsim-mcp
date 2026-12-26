@@ -10,6 +10,7 @@ from importlib.metadata import distribution
 from pathlib import Path
 
 import anyio
+import httpx2
 import pytest
 from fake_forum import ALICE, BOB, FEATURE_KEY, KEYS, POSTS, USERS, WRONG_KEYS, FakeForum
 from mcp import Client, StdioServerParameters
@@ -401,5 +402,44 @@ def test_the_address_is_fixed_and_no_setting_changes_it(lab, monkeypatch):
     """
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20, check=True)
     url, outcome = done.stdout.split()
-    assert url == "https://politsim.com/index.php?api/nodes/" and outcome == "upstream_error"
+    assert url == "https://politsim.com/api/nodes/" and outcome == "upstream_error"
     assert lab.forum.requests == []
+
+
+def test_canonical_urls_and_body_only_commit():
+    from politsim_mcp import errors, upstream
+
+    seen = []
+    code = "a" * 32
+    token = "b" * 32
+
+    async def record(request):
+        seen.append((request.method, str(request.url), (await request.aread()).decode()))
+        raise httpx2.ConnectError("offline test")
+
+    async def go():
+        forum = upstream.Forum(ALICE)
+        forum._http.event_hooks = {"request": [record]}
+        try:
+            for call in (
+                forum.identity(), forum.thread_posts(9128, 1), forum.conversation(42, 2),
+                forum.draft(code), forum.publication(code), forum.commit(code, token),
+            ):
+                with pytest.raises(errors.Failure):
+                    await call
+            for path in ("//other.test/x", "https://other.test/x", "../x", "nodes/?token=x", "x%2fy"):
+                with pytest.raises(errors.Failure):
+                    await forum._get(path)
+        finally:
+            await forum.aclose()
+
+    anyio.run(go)
+    base = "https://politsim.com/api/"
+    assert seen == [
+        ("GET", base + "politsim-mcp-identity/", ""),
+        ("GET", base + "threads/9128/posts?page=1", ""),
+        ("GET", base + "politsim-mcp-conversation/?conversation_id=42&page=2", ""),
+        ("GET", base + f"politsim-mcp-drafts/?draft_id={code}", ""),
+        ("GET", base + f"politsim-mcp-publish/?publish_id={code}", ""),
+        ("POST", base + "politsim-mcp-publish-commit/", f"publish_id={code}&token={token}"),
+    ]

@@ -25,7 +25,10 @@ COMMAND = "politsim-mcp-player"
 KEY_FILE = "POLITSIM_MCP_PLAYER_KEY_FILE"
 SCOPES = ("node:read", "politsim_mcp:identity", "thread:read")  # exactly these, no more and no fewer
 FEATURES = "POLITSIM_MCP_PLAYER_FEATURES"
-OPTIONAL = ("conversation_read", "forum_draft", "conversation_draft")  # each needs its own scope of the key as well
+# each needs its own scope of the key as well
+OPTIONAL = ("conversation_read", "forum_draft", "conversation_draft", "forum_publish", "conversation_publish")
+# What an unclear outcome of such a tool means. Without an entry it means that nothing was changed.
+UNCLEAR = {"draft": "draft_uncertain", "publish": "publish_uncertain"}
 
 log = logging.getLogger("politsim_mcp")
 
@@ -51,7 +54,7 @@ class Tool:
     args: type[Args]
     run: Callable[[Forum, Identity, Any], Awaitable[dict[str, Any]]]
     features: tuple[str, ...] = ()  # any one of them is enough; none means a basic tool
-    drafts: bool = False  # stores a draft on the forum
+    effect: str = ""  # draft: stores a draft; prepare: stores a text to confirm; publish: publishes. Empty: only reads
 
 
 def is_id(value: Any, expected: int) -> bool:
@@ -126,9 +129,10 @@ def build_server(
                     description=tool.description,
                     input_schema=tool.args.model_json_schema(),
                     annotations=types.ToolAnnotations(
-                        read_only_hint=not tool.drafts,
-                        destructive_hint=False,
-                        idempotent_hint=not tool.drafts,
+                        read_only_hint=not tool.effect,
+                        destructive_hint=tool.effect
+                        == "publish",  # an edit replaces a text; nothing sent can be recalled
+                        idempotent_hint=tool.effect in ("", "publish"),
                         open_world_hint=True,
                     ),
                 )
@@ -161,7 +165,11 @@ def build_server(
         except Failure as error:
             code = error.code
         except TimeoutError:
-            code = "draft_uncertain" if params.name in by_name and by_name[params.name].drafts else "upstream_error"
+            code = (
+                UNCLEAR.get(by_name[params.name].effect, "upstream_error")
+                if params.name in by_name
+                else "upstream_error"
+            )
         except Exception as error:  # no traceback: it could carry forum content
             log.error("unexpected %s", type(error).__name__)
             code = "internal_error"
@@ -200,7 +208,7 @@ def read_features(text: str) -> frozenset[str]:
     return frozenset(names)
 
 
-def run_stdio(tools: Iterable[Tool], instructions: str) -> None:
+def run_stdio(tools: Iterable[Tool], instructions: Callable[[frozenset[str]], str]) -> None:
     """Start the connector. The settings are the path of the key file and the list of optional features."""
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="%(name)s: %(levelname)s: %(message)s")
     try:
@@ -219,7 +227,7 @@ def run_stdio(tools: Iterable[Tool], instructions: str) -> None:
 
     async def serve() -> None:
         forum = Forum(key)
-        server = build_server(forum, tools, instructions, features)
+        server = build_server(forum, tools, instructions(features), features)
         try:
             async with stdio_server() as (read, write):
                 await server.run(read, write, server.create_initialization_options())

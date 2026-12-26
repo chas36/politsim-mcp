@@ -1,14 +1,13 @@
 """Bounded access to a fixed set of endpoints of one forum.
 
 There is deliberately no public method taking a path or URL and no way to act as another user: the forum itself
-decides what the key's owner sees. The only request that is not a GET stores a draft, which publishes nothing.
-There is no method that approves or publishes a draft, because the forum has none for a key.
+decides what the key's owner sees. Three requests are not a GET: storing a draft and preparing a text publish nothing,
+and `commit` publishes one prepared text. A draft cannot be approved from here: the forum has no such request for a key.
 """
 
 import re
 import time
 from typing import Any
-from urllib.parse import urlencode
 
 import anyio
 import httpx2
@@ -16,9 +15,21 @@ import httpx2
 from . import __version__, strict_json
 from .errors import Failure
 
-API_ROOT = "https://politsim.com/index.php?api"  # not configurable: the key is never sent anywhere else
+API_ROOT = "https://politsim.com/api"  # not configurable: the key is never sent anywhere else
 MAX_BODY_BYTES = 5 * 1024 * 1024
 MIN_INTERVAL_SECONDS = 0.1
+CODE = r"[0-9a-f]{32}"
+# The forum's own reasons for refusing to publish. The code is compared with this list, never repeated.
+REASONS = {
+    "disabled": "feature_off",
+    "forbidden": "credential_not_allowed",
+    "invalid": "invalid_arguments",
+    "not_available": "not_available",
+    "limit": "publish_limit",
+    "flood": "publish_wait",
+    "duplicate": "publish_duplicate",
+    "rejected": "publish_rejected",
+}
 HIDDEN = {403: "not_available", 404: "not_available"}  # one answer: do not reveal that hidden content exists
 
 
@@ -56,19 +67,29 @@ class Forum:
                 stack.extend(value)
 
     async def _get(self, path: str, refusals: dict[int, str] = HIDDEN, **params: int | str) -> dict[str, Any]:
-        return await self._request("GET", path + ("&" + urlencode(params) if params else ""), refusals)
+        return await self._request("GET", path, refusals, params=params)
 
     async def _request(
-        self, method: str, path: str, refusals: dict[int, str], form: dict[str, str] | None = None
+        self,
+        method: str,
+        path: str,
+        refusals: dict[int, str],
+        form: dict[str, str] | None = None,
+        reasons: dict[str, str] | None = None,
+        *,
+        params: dict[str, int | str] | None = None,
     ) -> dict[str, Any]:
+        # Only internal route segments. Query values and form data cannot supply a URL or change the origin.
+        if not re.fullmatch(r"[a-z0-9-]+(?:/[a-z0-9-]+)*/?", path):
+            raise Failure("internal_error")
         async with self._pace:
             await anyio.sleep(max(0.0, self._next_at - time.monotonic()))
             self._next_at = time.monotonic() + MIN_INTERVAL_SECONDS
         body = bytearray()
         try:
-            async with self._http.stream(method, f"{API_ROOT}/{path}", data=form) as response:
+            async with self._http.stream(method, f"{API_ROOT}/{path}", params=params, data=form) as response:
                 status = response.status_code
-                if status == 200:
+                if status == 200 or reasons and status in (400, 403, 404, 409, 429):
                     async for chunk in response.aiter_bytes():
                         body.extend(chunk)
                         if len(body) > MAX_BODY_BYTES:
@@ -77,6 +98,9 @@ class Forum:
             raise Failure("upstream_error") from None
         if status == 401:
             raise Failure("credential_rejected")
+        reason = reason_of(body) if reasons and status != 200 else None
+        if reasons and reason in reasons:
+            raise Failure(reasons[reason])
         if status in refusals:
             raise Failure(refusals[status])
         if status == 429:
@@ -133,6 +157,47 @@ class Forum:
             raise Failure("draft_uncertain")
         return draft
 
+    async def _publication(self, method: str, route: str, form: dict[str, str]) -> dict[str, Any]:
+        refusals = {403: "credential_not_allowed", 404: "not_available"}
+        return publication_of(
+            await self._request(
+                method, route, refusals, form if method == "POST" else None, REASONS,
+                params=form if method == "GET" else None,
+            ),
+            form.get("publish_id"),
+        )
+
+    async def prepare(self, kind: str, fields: dict[str, int | str]) -> dict[str, Any]:
+        """Ask what would be published. Changes nothing on the forum, so an unclear answer means just that."""
+        form = {"kind": kind} | {name: str(value) for name, value in fields.items()}
+        made = await self._publication("POST", "politsim-mcp-publish/", form)
+        token, title, message, before = (made.get(name) for name in ("token", "title", "message", "before"))
+        if (
+            made["kind"] != kind
+            or made["state"] != "pending"
+            or not isinstance(token, str)
+            or not re.fullmatch(CODE, token)
+            or not isinstance(title, str)
+            or not isinstance(message, str)
+            or not (isinstance(before, str) if kind == "post_edit" else before is None)
+            or not all(is_line(row, "what") for row in rows(made, "place"))
+            or not all(is_line(row) for row in rows(made, "recipients"))
+        ):
+            raise Failure("upstream_error")
+        return made
+
+    async def commit(self, publish_id: str, token: str) -> dict[str, Any]:
+        """Publish what was prepared. Sent once; the token is in the body, never in the address."""
+        try:
+            return await self._publication(
+                "POST", "politsim-mcp-publish-commit/", {"publish_id": publish_id, "token": token}
+            )
+        except Failure as error:
+            raise Failure("publish_uncertain" if error.code == "upstream_error" else error.code) from None
+
+    async def publication(self, publish_id: str) -> dict[str, Any]:
+        return await self._publication("GET", "politsim-mcp-publish/", {"publish_id": publish_id})
+
     async def nodes(self) -> list[dict[str, Any]]:
         return rows(await self._get("nodes/"), "nodes")
 
@@ -167,6 +232,40 @@ def draft_of(data: dict[str, Any], draft_id: str | None = None) -> dict[str, Any
     ):
         raise Failure("upstream_error")
     return draft
+
+
+def reason_of(body: bytes | bytearray) -> str | None:
+    """The code of one refusal of the forum's own part, without its prefix; None for anything else."""
+    try:
+        errors = strict_json.loads(body).get("errors")
+        code = errors[0]["code"]
+    except (ValueError, AttributeError, LookupError, TypeError):
+        return None
+    return code.removeprefix("mcp_player_") if isinstance(code, str) and code.startswith("mcp_player_") else None
+
+
+def is_line(row: dict[str, Any], *names: str) -> bool:
+    return type(row.get("id")) is int and all(isinstance(row.get(name), str) for name in ("name", *names))
+
+
+def publication_of(data: dict[str, Any], publish_id: str | None = None) -> dict[str, Any]:
+    made = data.get("publication")
+    if not isinstance(made, dict):
+        raise Failure("upstream_error")
+    found, states = made.get("publish_id"), ("pending", "done", "cancelled", "expired", "refused")
+    if (
+        not isinstance(found, str)
+        or not re.fullmatch(CODE, found)
+        or found != (publish_id or found)
+        or made.get("state") not in states
+        or made.get("result_type") not in ("", "thread", "post")
+        or not isinstance(made.get("kind"), str)
+        or not isinstance(made.get("reason"), str)
+        or type(made.get("expires_at")) is not int
+        or type(made.get("result_id")) is not int
+    ):
+        raise Failure("upstream_error")
+    return made
 
 
 def rows(data: dict[str, Any], field: str) -> list[dict[str, Any]]:

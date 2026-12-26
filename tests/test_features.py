@@ -169,7 +169,7 @@ def test_refusals_and_unclear_answers_are_not_repeated(extended):
     cases += [(200, b"{}", "draft_uncertain"), (200, b"garbage", "draft_uncertain")]
     steps = []
     for status, body, _ in cases:
-        answer = {"politsim-mcp-drafts": (status, body, {"Location": "/index.php?api/nodes/"})}
+        answer = {"politsim-mcp-drafts": (status, body, {"Location": "/api/nodes/"})}
         steps += [lambda answer=answer: setattr(extended.forum, "fail", answer), DRAFTS[1][::2]]
     for case, result in zip(cases, extended.session(FEATURE_KEY, *steps)[1], strict=True):
         assert result[0] and result[1].startswith(case[2] + ":"), (case, result)

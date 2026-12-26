@@ -28,6 +28,46 @@ MESSAGES = {
         "https://politsim.com/index.php?mcp-drafts/ и проверит. / It is unknown whether the draft was stored. Nothing was "
         "published. Do not repeat at once: let the player check the list on the site."
     ),
+    "publish_limit": (
+        "Слишком много публикаций за час или ожидающих подтверждения. Этот вызов ничего не опубликовал; о прежнем скажет "
+        "player_publish_status. / Too many publications this hour or too many waiting ones. This call published nothing; "
+        "player_publish_status tells about an earlier one."
+    ),
+    "publish_wait": (
+        "Форум просит паузу между сообщениями, ничего не опубликовано. Через полминуты повторите player_publish с теми же "
+        "данными. / The forum asks for a pause between messages. Nothing was published. Repeat player_publish with the same "
+        "arguments in half a minute."
+    ),
+    "publish_rejected": (
+        "Форум не принял текст по своим правилам, ничего не опубликовано. / The forum's own rules refused the text. Nothing "
+        "was published."
+    ),
+    "publish_changed": (
+        "Ничего не опубликовано: место, текст, участники или права изменились после подготовки. Подготовьте заново и снова "
+        "покажите игроку. / Nothing was published: the place, text, participants or rights have changed. Prepare again and "
+        "show the player the new preview."
+    ),
+    "publish_expired": (
+        "Ничего не опубликовано: срок подтверждения истёк. Подготовьте заново и снова покажите игроку. "
+        "/ Nothing was published: the time is over. Prepare again and show the player the new preview."
+    ),
+    "publish_replaced": (
+        "Ничего не опубликовано: для этого места уже подготовлен более новый текст. "
+        "/ Nothing was published: a newer text has been prepared for the same place."
+    ),
+    "publish_duplicate": (
+        "Этот же текст только что опубликован там же, второй раз он не опубликован. "
+        "/ The same text has just been published in the same place; it was not published again."
+    ),
+    "publish_mismatch": (
+        "Ничего не опубликовано: publish_id, token и what относятся к разным публикациям или искажены. Возьмите все три из "
+        "одного ответа. / Nothing was published: publish_id, token and what do not belong together. Take all three from one answer."
+    ),
+    "publish_uncertain": (
+        "Неизвестно, опубликовано ли. Не готовьте текст заново: спросите player_publish_status или повторите player_publish с "
+        "теми же данными, второй публикации не будет. / It is unknown whether it was published. Do not prepare it again: ask "
+        "player_publish_status, or repeat player_publish with the same arguments, which never publishes twice."
+    ),
     "not_available": "Не найдено или недоступно вам. / Not found or not accessible to you.",
     "upstream_error": (
         "Форум временно недоступен или ответил некорректно. / The forum is unavailable or sent a bad response."
